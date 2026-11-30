@@ -1,20 +1,17 @@
+// next.config.ts
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
-  experimental: {
-    agentFeedback: true,
+  // Gera a pasta "out" com o site pronto pra subir no Netlify
+  output: "export",
+
+  // Site estático não tem servidor de otimização de imagem
+  images: {
+    unoptimized: true,
   },
-  cacheComponents: true,
-  partialPrefetching: true,
-  turbopack: {
-    rules: {
-      "*.css": {
-        loaders: ["@tailwindcss/turbopack"],
-        as: "*.css",
-      },
-    },
-  },
+
+  // Não mostra o indicador do Next no canto da tela durante o desenvolvimento
+  devIndicators: false,
 };
 
 export default nextConfig;

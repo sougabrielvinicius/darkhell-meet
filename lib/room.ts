@@ -1,0 +1,701 @@
+// lib/room.ts
+import type Peer from "peerjs";
+import type { DataConnection, MediaConnection } from "peerjs";
+import {
+  CAMERA_PROFILE,
+  ICE_SERVERS,
+  IDLE_PROFILE,
+  MAX_PEOPLE,
+  PEER_PREFIX,
+  QUALITY_MODES,
+  type QualityKey,
+  type SendProfile,
+} from "./config";
+import { canShareScreen, createPlaceholderTrack, type PlaceholderTrack } from "./media";
+
+/* ---------- Tipos ---------- */
+export type RoomStatus = "connecting" | "ready" | "not-found" | "id-taken" | "full" | "error";
+
+export interface Participant {
+  id: string;
+  name: string;
+  mic: boolean;
+  cam: boolean;
+  screen: boolean;
+  stream: MediaStream | null; // áudio + câmera
+  screenStream: MediaStream | null; // só a tela
+  rtt: number | null; // ping em ms
+  fps: number | null; // quadros/s chegando
+}
+
+interface PeerEntry extends Participant {
+  conn: DataConnection | null;
+  call: MediaConnection | null;
+  trackKey: string; // evita recriar os streams à toa
+}
+
+export interface SelfState {
+  name: string;
+  mic: boolean;
+  cam: boolean;
+  screen: boolean;
+  micAvailable: boolean;
+}
+
+export interface RoomNotice {
+  id: number;
+  text: string;
+}
+
+export interface RoomOptions {
+  code: string;
+  isHost: boolean;
+  name: string;
+  quality: QualityKey;
+}
+
+type Message =
+  | { type: "state"; name: string; mic: boolean; cam: boolean; screen: boolean }
+  | { type: "peers"; ids: string[] }
+  | { type: "full" };
+
+type StatsEntry = RTCStats & {
+  selectedCandidatePairId?: string;
+  state?: string;
+  currentRoundTripTime?: number;
+  kind?: string;
+  framesPerSecond?: number;
+};
+
+// Posição de cada vídeo na conexão (sempre nessa ordem)
+const CAM_SLOT = 0;
+const SCREEN_SLOT = 1;
+
+// Câmera mais leve enquanto a tela também está sendo enviada
+const CAMERA_WITH_SCREEN_PROFILE: SendProfile = {
+  fps: 24,
+  bitrate: 800_000,
+  pref: "balanced",
+};
+
+// Transceivers de vídeo na ordem em que foram negociados
+function videoTransceivers(pc: RTCPeerConnection): RTCRtpTransceiver[] {
+  return pc.getTransceivers().filter((t) => t.receiver.track?.kind === "video");
+}
+
+/* ---------- Sala ---------- */
+export class Room {
+  readonly code: string;
+  readonly isHost: boolean;
+  readonly hostId: string;
+
+  quality: QualityKey;
+  status: RoomStatus = "connecting";
+  errorMessage = "";
+  notice: RoomNotice | null = null;
+  self: SelfState;
+
+  audioContext: AudioContext | null = null;
+  micStream: MediaStream | null = null;
+  preview: MediaStream | null = null; // sua câmera
+  screenPreview: MediaStream | null = null; // sua tela
+
+  private peer: Peer | null = null;
+  private peers = new Map<string, PeerEntry>();
+  private listeners = new Set<() => void>();
+  private version = 0;
+
+  private outStream: MediaStream | null = null;
+  private audioTrack: MediaStreamTrack | null = null;
+  private destination: MediaStreamAudioDestinationNode | null = null;
+  private micGain: GainNode | null = null;
+
+  private camPlaceholder: PlaceholderTrack | null = null;
+  private screenPlaceholder: PlaceholderTrack | null = null;
+  private camSlotTrack: MediaStreamTrack | null = null;
+  private screenSlotTrack: MediaStreamTrack | null = null;
+
+  private camTrack: MediaStreamTrack | null = null;
+  private screenStream: MediaStream | null = null;
+  private screenAudioSource: MediaStreamAudioSourceNode | null = null;
+
+  private statsTimer: number | null = null;
+  private joinedHost = false;
+  private closed = false;
+  private tunedCalls = new WeakSet<MediaConnection>();
+
+  constructor({ code, isHost, name, quality }: RoomOptions) {
+    this.code = code;
+    this.isHost = isHost;
+    this.hostId = PEER_PREFIX + code;
+    this.quality = quality;
+    this.self = { name, mic: false, cam: false, screen: false, micAvailable: false };
+  }
+
+  /* ---------- Integração com React ---------- */
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  };
+
+  getVersion = () => this.version;
+
+  private emit() {
+    this.version++;
+    this.listeners.forEach((fn) => fn());
+  }
+
+  get participants(): Participant[] {
+    return [...this.peers.values()].map(
+      ({ conn: _conn, call: _call, trackKey: _key, ...p }) => p,
+    );
+  }
+
+  /* ---------- Início ---------- */
+  async start() {
+    try {
+      await this.setupMedia();
+    } catch {
+      this.fail("Não foi possível iniciar o áudio neste navegador.");
+      return;
+    }
+
+    // Importa o PeerJS só no navegador (evita erro no build do Next)
+    const { default: PeerCtor } = await import("peerjs");
+    if (this.closed) return;
+
+    const options = { config: { iceServers: ICE_SERVERS } };
+    const peer = this.isHost ? new PeerCtor(this.hostId, options) : new PeerCtor(options);
+    this.peer = peer;
+
+    peer.on("open", () => {
+      if (this.isHost) {
+        this.status = "ready";
+        this.emit();
+      } else {
+        this.connectTo(this.hostId);
+      }
+    });
+
+    peer.on("connection", (conn) => this.handleConn(conn));
+
+    peer.on("call", (call) => {
+      call.answer(this.outStream!);
+      this.handleCall(call);
+    });
+
+    peer.on("disconnected", () => {
+      if (!this.closed && !peer.destroyed) peer.reconnect();
+    });
+
+    peer.on("error", (err) => {
+      const type = String(err.type);
+      if (type === "peer-unavailable") {
+        const id = String(err.message).split(" ").pop() ?? "";
+        if (id === this.hostId && !this.joinedHost) {
+          this.status = "not-found";
+          this.emit();
+        }
+        this.remove(id);
+        return;
+      }
+      if (type === "unavailable-id") {
+        this.status = "id-taken";
+        this.emit();
+        return;
+      }
+      if (type === "network" || type === "server-error" || type === "socket-error") {
+        this.showNotice("Problema de conexão com o servidor. Tentando de novo…");
+        return;
+      }
+      console.warn("[room]", type, err);
+    });
+
+    this.statsTimer = window.setInterval(() => void this.pollStats(), 1000);
+  }
+
+  private async setupMedia() {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    this.audioContext = new Ctx();
+    await this.audioContext.resume().catch(() => {});
+
+    // Tudo que você manda de áudio (mic + som da tela) passa por esse "mixer"
+    this.destination = this.audioContext.createMediaStreamDestination();
+    this.micGain = this.audioContext.createGain();
+    this.micGain.connect(this.destination);
+    this.audioTrack = this.destination.stream.getAudioTracks()[0];
+
+    try {
+      this.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      this.audioContext.createMediaStreamSource(this.micStream).connect(this.micGain);
+      this.self.mic = true;
+      this.self.micAvailable = true;
+    } catch {
+      this.micGain.gain.value = 0;
+      this.showNotice("Microfone não liberado. Você entrou só ouvindo.");
+    }
+
+    // Dois "espaços" de vídeo, começando com imagem preta
+    this.camPlaceholder = createPlaceholderTrack();
+    this.screenPlaceholder = createPlaceholderTrack();
+    this.camSlotTrack = this.camPlaceholder.track;
+    this.screenSlotTrack = this.screenPlaceholder.track;
+    this.preview = new MediaStream([this.camSlotTrack]);
+    this.rebuildOutStream();
+  }
+
+  // Sempre na ordem: áudio, câmera, tela
+  private rebuildOutStream() {
+    this.outStream = new MediaStream([this.audioTrack!, this.camSlotTrack!, this.screenSlotTrack!]);
+  }
+
+  /* ---------- Conexões ---------- */
+  private entry(id: string): PeerEntry {
+    let e = this.peers.get(id);
+    if (!e) {
+      e = {
+        id,
+        name: "Conectando…",
+        mic: false,
+        cam: false,
+        screen: false,
+        stream: null,
+        screenStream: null,
+        rtt: null,
+        fps: null,
+        conn: null,
+        call: null,
+        trackKey: "",
+      };
+      this.peers.set(id, e);
+    }
+    return e;
+  }
+
+  private connectTo(id: string) {
+    if (!this.peer || this.closed || id === this.peer.id) return;
+    if (this.peers.get(id)?.conn) return;
+    const conn = this.peer.connect(id, { reliable: true });
+    this.handleConn(conn);
+    const call = this.peer.call(id, this.outStream!);
+    this.handleCall(call);
+  }
+
+  private handleConn(conn: DataConnection) {
+    const e = this.entry(conn.peer);
+    e.conn = conn;
+
+    conn.on("open", () => {
+      // Sala cheia: o anfitrião recusa
+      if (this.isHost && this.peers.size > MAX_PEOPLE - 1) {
+        conn.send({ type: "full" } satisfies Message);
+        window.setTimeout(() => this.remove(conn.peer), 500);
+        return;
+      }
+
+      if (conn.peer === this.hostId) {
+        this.joinedHost = true;
+        this.status = "ready";
+      }
+
+      // O anfitrião passa a lista de quem já está na sala pro novato
+      if (this.isHost) {
+        conn.send({ type: "peers", ids: this.connectedIds(conn.peer) } satisfies Message);
+      }
+
+      conn.send(this.stateMessage());
+      this.emit();
+    });
+
+    conn.on("data", (data) => this.onMessage(conn.peer, data as Message));
+    conn.on("close", () => this.remove(conn.peer));
+    conn.on("error", () => this.remove(conn.peer));
+  }
+
+  private handleCall(call: MediaConnection) {
+    const e = this.entry(call.peer);
+    e.call = call;
+
+    call.on("stream", () => {
+      this.refreshRemoteStreams(e);
+      this.tuneCall(call);
+    });
+    call.on("close", () => this.remove(call.peer));
+    call.on("error", () => this.remove(call.peer));
+
+    const pc = call.peerConnection;
+    pc?.addEventListener("track", () => this.refreshRemoteStreams(e));
+
+    this.tuneCall(call);
+  }
+
+  // Separa o que chega: [áudio + câmera] e [tela]
+  private refreshRemoteStreams(e: PeerEntry) {
+    const pc = e.call?.peerConnection;
+    if (!pc) return;
+
+    const audio = pc.getTransceivers().find((t) => t.receiver.track?.kind === "audio")?.receiver.track;
+    const videos = videoTransceivers(pc).map((t) => t.receiver.track);
+    const cam = videos[CAM_SLOT];
+    const screen = videos[SCREEN_SLOT];
+
+    const key = [audio?.id, cam?.id, screen?.id].join("|");
+    if (key === e.trackKey) return;
+    e.trackKey = key;
+
+    const main = [audio, cam].filter((t): t is MediaStreamTrack => !!t);
+    e.stream = main.length ? new MediaStream(main) : null;
+    e.screenStream = screen ? new MediaStream([screen]) : null;
+    this.emit();
+  }
+
+  private onMessage(from: string, msg: Message) {
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "state") {
+      const e = this.peers.get(from);
+      if (!e) return;
+      e.name = String(msg.name || "Sem nome").slice(0, 32);
+      e.mic = !!msg.mic;
+      e.cam = !!msg.cam;
+      e.screen = !!msg.screen;
+      this.emit();
+    } else if (msg.type === "peers" && Array.isArray(msg.ids)) {
+      msg.ids.forEach((id) => this.connectTo(id));
+    } else if (msg.type === "full") {
+      this.status = "full";
+      this.teardown();
+      this.emit();
+    }
+  }
+
+  private connectedIds(exclude: string): string[] {
+    return [...this.peers.values()]
+      .filter((e) => e.id !== exclude && e.conn?.open)
+      .map((e) => e.id);
+  }
+
+  private remove(id: string) {
+    const e = this.peers.get(id);
+    if (!e) return;
+    this.peers.delete(id);
+    e.call?.close();
+    e.conn?.close();
+
+    if (!this.closed && e.name !== "Conectando…") {
+      this.showNotice(`${e.name} saiu da reunião.`);
+    }
+    if (!this.closed && id === this.hostId && !this.isHost) {
+      this.showNotice("Quem criou a sala saiu. Vocês continuam conectados, mas ninguém novo consegue entrar.");
+    }
+    this.emit();
+  }
+
+  private stateMessage(): Message {
+    const { name, mic, cam, screen } = this.self;
+    return { type: "state", name, mic, cam, screen };
+  }
+
+  private broadcast() {
+    const msg = this.stateMessage();
+    for (const e of this.peers.values()) {
+      if (e.conn?.open) e.conn.send(msg);
+    }
+  }
+
+  /* ---------- Microfone ---------- */
+  toggleMic() {
+    if (!this.self.micAvailable || !this.micGain) return;
+    this.self.mic = !this.self.mic;
+    this.micGain.gain.value = this.self.mic ? 1 : 0;
+    this.micStream?.getAudioTracks().forEach((t) => (t.enabled = this.self.mic));
+    this.broadcast();
+    this.emit();
+  }
+
+  /* ---------- Câmera ---------- */
+  async toggleCamera() {
+    if (this.self.cam) this.stopCamera();
+    else await this.startCamera();
+  }
+
+  async startCamera() {
+    if (this.self.cam) return;
+    let track: MediaStreamTrack;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+          facingMode: "user",
+        },
+      });
+      track = stream.getVideoTracks()[0];
+    } catch {
+      this.showNotice("Não foi possível acessar a câmera.");
+      return;
+    }
+
+    track.onended = () => this.stopCamera();
+    this.camTrack = track;
+    this.self.cam = true;
+    this.setSlotTrack(CAM_SLOT, track);
+    this.preview = new MediaStream([track]);
+    this.afterMediaChange();
+  }
+
+  stopCamera() {
+    if (!this.self.cam) return;
+    this.self.cam = false;
+    this.setSlotTrack(CAM_SLOT, this.camPlaceholder!.track);
+    this.preview = new MediaStream([this.camPlaceholder!.track]);
+    this.camTrack?.stop();
+    this.camTrack = null;
+    this.afterMediaChange();
+  }
+
+  /* ---------- Tela ---------- */
+  async toggleScreen() {
+    if (this.self.screen) this.stopScreen();
+    else await this.startScreen();
+  }
+
+  async startScreen(quality: QualityKey = this.quality) {
+    if (!canShareScreen()) {
+      this.showNotice("Este dispositivo não consegue compartilhar a tela. Use o PC.");
+      return;
+    }
+
+    this.quality = quality;
+    const mode = QUALITY_MODES[quality];
+    const video: MediaTrackConstraints = { frameRate: { ideal: mode.fps, max: mode.fps } };
+    if (mode.width && mode.height) {
+      video.width = { max: mode.width };
+      video.height = { max: mode.height };
+    }
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video, audio: true });
+    } catch {
+      return; // usuário cancelou
+    }
+
+    if (this.self.screen) this.stopScreen();
+
+    const track = stream.getVideoTracks()[0];
+    if ("contentHint" in track) track.contentHint = mode.hint;
+    track.onended = () => this.stopScreen();
+
+    // Som da aba/sistema vai junto com o seu microfone
+    const audio = stream.getAudioTracks()[0];
+    if (audio && this.audioContext && this.destination) {
+      this.screenAudioSource = this.audioContext.createMediaStreamSource(new MediaStream([audio]));
+      this.screenAudioSource.connect(this.destination);
+    }
+
+    this.screenStream = stream;
+    this.self.screen = true;
+    this.setSlotTrack(SCREEN_SLOT, track);
+    this.screenPreview = new MediaStream([track]);
+    this.afterMediaChange();
+  }
+
+  stopScreen() {
+    if (!this.self.screen) return;
+    this.self.screen = false;
+    this.screenAudioSource?.disconnect();
+    this.screenAudioSource = null;
+    this.setSlotTrack(SCREEN_SLOT, this.screenPlaceholder!.track);
+    this.screenPreview = null;
+    this.screenStream?.getTracks().forEach((t) => t.stop());
+    this.screenStream = null;
+    this.afterMediaChange();
+  }
+
+  /* ---------- Qualidade ---------- */
+  async setQuality(quality: QualityKey) {
+    this.quality = quality;
+    const track = this.screenStream?.getVideoTracks()[0];
+    if (this.self.screen && track) {
+      const mode = QUALITY_MODES[quality];
+      const c: MediaTrackConstraints = { frameRate: { ideal: mode.fps, max: mode.fps } };
+      if (mode.width && mode.height) {
+        c.width = { max: mode.width };
+        c.height = { max: mode.height };
+      }
+      await track.applyConstraints(c).catch(() => {});
+      if ("contentHint" in track) track.contentHint = mode.hint;
+    }
+    this.tuneAll();
+    this.emit();
+  }
+
+  /* ---------- Troca de vídeo sem reconectar ---------- */
+  private setSlotTrack(slot: number, track: MediaStreamTrack) {
+    if (slot === CAM_SLOT) this.camSlotTrack = track;
+    else this.screenSlotTrack = track;
+    this.rebuildOutStream();
+
+    for (const e of this.peers.values()) {
+      const pc = e.call?.peerConnection;
+      if (!pc) continue;
+      const sender = videoTransceivers(pc)[slot]?.sender;
+      sender?.replaceTrack(track).catch(() => {});
+    }
+  }
+
+  private afterMediaChange() {
+    this.tuneAll();
+    this.broadcast();
+    this.emit();
+  }
+
+  /* ---------- Ajuste de bitrate/FPS por vídeo ---------- */
+  private profileFor(slot: number): SendProfile {
+    if (slot === SCREEN_SLOT) {
+      return this.self.screen ? QUALITY_MODES[this.quality] : IDLE_PROFILE;
+    }
+    if (!this.self.cam) return IDLE_PROFILE;
+    return this.self.screen ? CAMERA_WITH_SCREEN_PROFILE : CAMERA_PROFILE;
+  }
+
+  private tuneAll() {
+    for (const e of this.peers.values()) {
+      if (e.call) this.tuneCall(e.call);
+    }
+  }
+
+  private tuneCall(call: MediaConnection) {
+    const pc = call.peerConnection;
+    if (!pc) return;
+
+    const apply = async () => {
+      const transceivers = videoTransceivers(pc);
+      for (let slot = 0; slot < transceivers.length; slot++) {
+        const sender = transceivers[slot].sender;
+        if (!sender.track) continue;
+        const profile = this.profileFor(slot);
+        const params = sender.getParameters() as RTCRtpSendParameters & {
+          degradationPreference?: string;
+        };
+        if (!params.encodings || params.encodings.length === 0) continue;
+        params.encodings[0].maxBitrate = profile.bitrate;
+        params.encodings[0].maxFramerate = profile.fps;
+        params.degradationPreference = profile.pref;
+        try {
+          await sender.setParameters(params);
+        } catch {
+          delete params.degradationPreference;
+          try {
+            await sender.setParameters(params);
+          } catch {
+            /* navegador não aceitou, segue com o padrão */
+          }
+        }
+      }
+    };
+
+    if (pc.connectionState === "connected") void apply();
+
+    if (!this.tunedCalls.has(call)) {
+      this.tunedCalls.add(call);
+      pc.addEventListener("connectionstatechange", () => {
+        if (pc.connectionState === "connected") void apply();
+      });
+    }
+  }
+
+  /* ---------- Ping e FPS ---------- */
+  private async pollStats() {
+    let changed = false;
+
+    for (const e of this.peers.values()) {
+      const pc = e.call?.peerConnection;
+      if (!pc) continue;
+      try {
+        const report = await pc.getStats();
+        let pairId: string | undefined;
+        let fallback: StatsEntry | null = null;
+        let fps: number | null = null;
+
+        report.forEach((r: StatsEntry) => {
+          if (r.type === "transport" && r.selectedCandidatePairId) pairId = r.selectedCandidatePairId;
+          if (r.type === "candidate-pair" && r.state === "succeeded" && r.currentRoundTripTime != null) {
+            fallback = r;
+          }
+          // Mostra o vídeo mais fluido que está chegando (geralmente a tela)
+          if (r.type === "inbound-rtp" && r.kind === "video" && r.framesPerSecond != null) {
+            fps = Math.max(fps ?? 0, Math.round(r.framesPerSecond));
+          }
+        });
+
+        const pair = ((pairId && report.get(pairId)) || fallback) as StatsEntry | null;
+        const rtt = pair?.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null;
+
+        if (rtt !== e.rtt || fps !== e.fps) {
+          e.rtt = rtt;
+          e.fps = fps;
+          changed = true;
+        }
+      } catch {
+        /* conexão fechando */
+      }
+    }
+
+    if (changed) this.emit();
+  }
+
+  /* ---------- Avisos ---------- */
+  showNotice(text: string) {
+    this.notice = { id: Date.now(), text };
+    this.emit();
+  }
+
+  clearNotice() {
+    this.notice = null;
+    this.emit();
+  }
+
+  private fail(message: string) {
+    this.status = "error";
+    this.errorMessage = message;
+    this.emit();
+  }
+
+  /* ---------- Sair ---------- */
+  private teardown() {
+    const entries = [...this.peers.values()];
+    this.peers.clear();
+    entries.forEach((e) => {
+      e.call?.close();
+      e.conn?.close();
+    });
+    this.peer?.destroy();
+    this.peer = null;
+  }
+
+  leave() {
+    if (this.closed) return;
+    this.closed = true;
+
+    if (this.statsTimer) window.clearInterval(this.statsTimer);
+    this.teardown();
+
+    this.camTrack?.stop();
+    this.screenStream?.getTracks().forEach((t) => t.stop());
+    this.micStream?.getTracks().forEach((t) => t.stop());
+    this.camPlaceholder?.dispose();
+    this.screenPlaceholder?.dispose();
+    this.audioContext?.close().catch(() => {});
+
+    this.emit();
+  }
+}

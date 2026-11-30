@@ -17,6 +17,7 @@ interface TileProps {
   variant?: "person" | "screen";
   rtt?: number | null;
   fps?: number | null;
+  relay?: boolean; // conexão passando pelo servidor TURN
   isSelf?: boolean;
   className?: string;
 }
@@ -31,6 +32,7 @@ export default function Tile({
   variant = "person",
   rtt = null,
   fps = null,
+  relay = false,
   isSelf = false,
   className = "",
 }: TileProps) {
@@ -108,7 +110,7 @@ export default function Tile({
         ) : (
           <span />
         )}
-        {!isSelf && <PingBadge rtt={rtt} fps={fps} showFps={isScreen} />}
+        {!isSelf && <PingBadge rtt={rtt} fps={fps} showFps={isScreen} relay={relay} />}
       </div>
 
       {/* Rodapé: nome + mic */}

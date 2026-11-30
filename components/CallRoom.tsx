@@ -26,6 +26,7 @@ interface TileData {
   speakingStream: MediaStream | null;
   rtt: number | null;
   fps: number | null;
+  relay: boolean;
   isSelf: boolean;
 }
 
@@ -126,6 +127,7 @@ export default function CallRoom({ room, onLeave, onQualityChange }: CallRoomPro
       speakingStream: room.micStream,
       rtt: null,
       fps: null,
+      relay: false,
       isSelf: true,
     },
     ...participants.map(
@@ -139,6 +141,7 @@ export default function CallRoom({ room, onLeave, onQualityChange }: CallRoomPro
         speakingStream: p.stream,
         rtt: p.rtt,
         fps: p.fps,
+        relay: p.relay,
         isSelf: false,
       }),
     ),
@@ -159,6 +162,7 @@ export default function CallRoom({ room, onLeave, onQualityChange }: CallRoomPro
           speakingStream: null,
           rtt: p.rtt,
           fps: p.fps,
+          relay: p.relay,
           isSelf: false,
         }),
       ),
@@ -174,6 +178,7 @@ export default function CallRoom({ room, onLeave, onQualityChange }: CallRoomPro
             speakingStream: null,
             rtt: null,
             fps: null,
+            relay: false,
             isSelf: true,
           } satisfies TileData,
         ]
@@ -198,6 +203,7 @@ export default function CallRoom({ room, onLeave, onQualityChange }: CallRoomPro
       speakingStream={t.speakingStream}
       rtt={t.rtt}
       fps={t.fps}
+      relay={t.relay}
       isSelf={t.isSelf}
     />
   );

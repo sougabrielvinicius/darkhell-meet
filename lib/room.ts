@@ -26,6 +26,7 @@ export interface Participant {
   screenStream: MediaStream | null; // só a tela
   rtt: number | null; // ping em ms
   fps: number | null; // quadros/s chegando
+  relay: boolean; // conexão passando pelo servidor TURN
 }
 
 interface PeerEntry extends Participant {
@@ -71,6 +72,9 @@ type StatsEntry = RTCStats & {
   currentRoundTripTime?: number;
   kind?: string;
   framesPerSecond?: number;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+  candidateType?: string;
 };
 
 // Posição de cada vídeo na conexão (sempre nessa ordem)
@@ -90,6 +94,8 @@ const PEER_TIMEOUT_MS = 10_000; // sem sinal por 10s = saiu
 const CONNECT_TIMEOUT_MS = 15_000; // conexão que nunca abriu
 const MEDIA_TIMEOUT_MS = 12_000; // áudio/vídeo travado
 const MAX_MEDIA_RETRIES = 3;
+const JOIN_TIMEOUT_MS = 20_000; // tempo máximo pra entrar na sala
+const TURN_FETCH_TIMEOUT_MS = 5_000; // tempo máximo pra buscar o TURN
 
 // Transceivers de vídeo na ordem em que foram negociados
 function videoTransceivers(pc: RTCPeerConnection): RTCRtpTransceiver[] {
@@ -107,6 +113,7 @@ export class Room {
   errorMessage = "";
   notice: RoomNotice | null = null;
   self: SelfState;
+  usingTurn = false; // o servidor TURN está disponível nesta sessão
 
   audioContext: AudioContext | null = null;
   micStream: MediaStream | null = null;
@@ -133,6 +140,7 @@ export class Room {
   private screenAudioSource: MediaStreamAudioSourceNode | null = null;
 
   private timer: number | null = null;
+  private joinTimer: number | null = null;
   private tick = 0;
   private joinedHost = false;
   private closed = false;
@@ -186,11 +194,26 @@ export class Room {
       return;
     }
 
+    // Se não entrar em 20s, mostra erro em vez de ficar carregando pra sempre
+    this.joinTimer = window.setTimeout(() => {
+      if (this.closed || this.status !== "connecting") return;
+      this.fail(
+        this.isHost
+          ? "Não foi possível criar a sala. Confira sua internet e tente de novo."
+          : "Não foi possível conectar à sala. A rede de alguém pode estar bloqueando a conexão. Tentem de novo em instantes.",
+      );
+      this.teardown();
+    }, JOIN_TIMEOUT_MS);
+
+    // Servidores STUN + TURN (se a função do Netlify responder)
+    const iceServers = await this.loadIceServers();
+    if (this.closed) return;
+
     // Importa o PeerJS só no navegador (evita erro no build do Next)
     const { default: PeerCtor } = await import("peerjs");
     if (this.closed) return;
 
-    const options = { config: { iceServers: ICE_SERVERS } };
+    const options = { config: { iceServers } };
     const peer = this.isHost ? new PeerCtor(this.hostId, options) : new PeerCtor(options);
     this.peer = peer;
 
@@ -249,6 +272,27 @@ export class Room {
     }, 1000);
   }
 
+  // Busca as credenciais temporárias do TURN na função do Netlify
+  private async loadIceServers(): Promise<RTCIceServer[]> {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), TURN_FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch("/api/turn", { cache: "no-store", signal: controller.signal });
+      if (res.ok) {
+        const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          this.usingTurn = true;
+          return [...ICE_SERVERS, ...data.iceServers];
+        }
+      }
+    } catch {
+      /* sem TURN (ex.: rodando local), segue só com STUN */
+    } finally {
+      window.clearTimeout(timeout);
+    }
+    return ICE_SERVERS;
+  }
+
   private async setupMedia() {
     const Ctx =
       window.AudioContext ||
@@ -302,6 +346,7 @@ export class Room {
         screenStream: null,
         rtt: null,
         fps: null,
+        relay: false,
         conn: null,
         call: null,
         trackKey: "",
@@ -394,6 +439,7 @@ export class Room {
     e.trackKey = "";
     e.rtt = null;
     e.fps = null;
+    e.relay = false;
 
     // Se os dados ainda estão abertos, quem ligou refaz a chamada no checkHealth
     if (!e.conn?.open) this.remove(e.id);
@@ -550,6 +596,7 @@ export class Room {
     e.trackKey = "";
     e.rtt = null;
     e.fps = null;
+    e.relay = false;
     e.mediaBadSince = Date.now();
 
     const call = this.peer.call(e.id, this.outStream!);
@@ -773,7 +820,7 @@ export class Room {
     }
   }
 
-  /* ---------- Ping e FPS ---------- */
+  /* ---------- Ping, FPS e tipo de conexão ---------- */
   private async pollStats() {
     let changed = false;
 
@@ -800,9 +847,22 @@ export class Room {
         const pair = ((pairId && report.get(pairId)) || fallback) as StatsEntry | null;
         const rtt = pair?.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null;
 
-        if (rtt !== e.rtt || fps !== e.fps) {
+        // Se algum lado do caminho escolhido é "relay", está passando pelo TURN
+        let relay = false;
+        if (pair) {
+          const local = pair.localCandidateId
+            ? (report.get(pair.localCandidateId) as StatsEntry | undefined)
+            : undefined;
+          const remote = pair.remoteCandidateId
+            ? (report.get(pair.remoteCandidateId) as StatsEntry | undefined)
+            : undefined;
+          relay = local?.candidateType === "relay" || remote?.candidateType === "relay";
+        }
+
+        if (rtt !== e.rtt || fps !== e.fps || relay !== e.relay) {
           e.rtt = rtt;
           e.fps = fps;
+          e.relay = relay;
           changed = true;
         }
       } catch {
@@ -847,6 +907,7 @@ export class Room {
     this.closed = true;
 
     if (this.timer) window.clearInterval(this.timer);
+    if (this.joinTimer) window.clearTimeout(this.joinTimer);
     this.teardown();
 
     this.camTrack?.stop();

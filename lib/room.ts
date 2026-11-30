@@ -32,6 +32,11 @@ interface PeerEntry extends Participant {
   conn: DataConnection | null;
   call: MediaConnection | null;
   trackKey: string; // evita recriar os streams à toa
+  initiator: boolean; // fui eu que liguei pra essa pessoa?
+  lastSeen: number; // último sinal de vida recebido
+  mediaBadSince: number; // desde quando o áudio/vídeo não está conectado
+  retries: number;
+  gaveUp: boolean;
 }
 
 export interface SelfState {
@@ -57,7 +62,8 @@ export interface RoomOptions {
 type Message =
   | { type: "state"; name: string; mic: boolean; cam: boolean; screen: boolean }
   | { type: "peers"; ids: string[] }
-  | { type: "full" };
+  | { type: "full" }
+  | { type: "hb" };
 
 type StatsEntry = RTCStats & {
   selectedCandidatePairId?: string;
@@ -77,6 +83,13 @@ const CAMERA_WITH_SCREEN_PROFILE: SendProfile = {
   bitrate: 800_000,
   pref: "balanced",
 };
+
+// Saúde da conexão
+const HEARTBEAT_EVERY_TICKS = 2; // manda sinal de vida a cada 2s
+const PEER_TIMEOUT_MS = 10_000; // sem sinal por 10s = saiu
+const CONNECT_TIMEOUT_MS = 15_000; // conexão que nunca abriu
+const MEDIA_TIMEOUT_MS = 12_000; // áudio/vídeo travado
+const MAX_MEDIA_RETRIES = 3;
 
 // Transceivers de vídeo na ordem em que foram negociados
 function videoTransceivers(pc: RTCPeerConnection): RTCRtpTransceiver[] {
@@ -119,7 +132,8 @@ export class Room {
   private screenStream: MediaStream | null = null;
   private screenAudioSource: MediaStreamAudioSourceNode | null = null;
 
-  private statsTimer: number | null = null;
+  private timer: number | null = null;
+  private tick = 0;
   private joinedHost = false;
   private closed = false;
   private tunedCalls = new WeakSet<MediaConnection>();
@@ -149,7 +163,17 @@ export class Room {
 
   get participants(): Participant[] {
     return [...this.peers.values()].map(
-      ({ conn: _conn, call: _call, trackKey: _key, ...p }) => p,
+      ({
+        conn: _conn,
+        call: _call,
+        trackKey: _key,
+        initiator: _init,
+        lastSeen: _seen,
+        mediaBadSince: _bad,
+        retries: _retries,
+        gaveUp: _gaveUp,
+        ...p
+      }) => p,
     );
   }
 
@@ -181,9 +205,12 @@ export class Room {
 
     peer.on("connection", (conn) => this.handleConn(conn));
 
+    // Chegou ligação (nova ou refeita): atende e descarta a antiga
     peer.on("call", (call) => {
+      const old = this.peers.get(call.peer)?.call;
       call.answer(this.outStream!);
       this.handleCall(call);
+      if (old && old !== call) old.close();
     });
 
     peer.on("disconnected", () => {
@@ -213,7 +240,13 @@ export class Room {
       console.warn("[room]", type, err);
     });
 
-    this.statsTimer = window.setInterval(() => void this.pollStats(), 1000);
+    // Relógio da sala: ping, sinal de vida e checagem de conexões travadas
+    this.timer = window.setInterval(() => {
+      this.tick++;
+      if (this.tick % HEARTBEAT_EVERY_TICKS === 0) this.sendHeartbeat();
+      this.checkHealth();
+      void this.pollStats();
+    }, 1000);
   }
 
   private async setupMedia() {
@@ -272,6 +305,11 @@ export class Room {
         conn: null,
         call: null,
         trackKey: "",
+        initiator: false,
+        lastSeen: Date.now(),
+        mediaBadSince: 0,
+        retries: 0,
+        gaveUp: false,
       };
       this.peers.set(id, e);
     }
@@ -281,6 +319,8 @@ export class Room {
   private connectTo(id: string) {
     if (!this.peer || this.closed || id === this.peer.id) return;
     if (this.peers.get(id)?.conn) return;
+    const e = this.entry(id);
+    e.initiator = true;
     const conn = this.peer.connect(id, { reliable: true });
     this.handleConn(conn);
     const call = this.peer.call(id, this.outStream!);
@@ -295,9 +335,12 @@ export class Room {
       // Sala cheia: o anfitrião recusa
       if (this.isHost && this.peers.size > MAX_PEOPLE - 1) {
         conn.send({ type: "full" } satisfies Message);
-        window.setTimeout(() => this.remove(conn.peer), 500);
+        window.setTimeout(() => this.remove(conn.peer, true), 500);
         return;
       }
+
+      const current = this.peers.get(conn.peer);
+      if (current) current.lastSeen = Date.now();
 
       if (conn.peer === this.hostId) {
         this.joinedHost = true;
@@ -314,31 +357,54 @@ export class Room {
     });
 
     conn.on("data", (data) => this.onMessage(conn.peer, data as Message));
-    conn.on("close", () => this.remove(conn.peer));
-    conn.on("error", () => this.remove(conn.peer));
+
+    // Só remove se essa ainda for a conexão atual da pessoa
+    const onClose = () => {
+      if (this.peers.get(conn.peer)?.conn === conn) this.remove(conn.peer);
+    };
+    conn.on("close", onClose);
+    conn.on("error", onClose);
   }
 
   private handleCall(call: MediaConnection) {
     const e = this.entry(call.peer);
     e.call = call;
+    e.trackKey = "";
+    e.mediaBadSince = 0;
 
     call.on("stream", () => {
-      this.refreshRemoteStreams(e);
+      this.refreshRemoteStreams(call.peer);
       this.tuneCall(call);
     });
-    call.on("close", () => this.remove(call.peer));
-    call.on("error", () => this.remove(call.peer));
+    call.on("close", () => this.onCallClosed(call));
+    call.on("error", () => this.onCallClosed(call));
 
-    const pc = call.peerConnection;
-    pc?.addEventListener("track", () => this.refreshRemoteStreams(e));
+    call.peerConnection?.addEventListener("track", () => this.refreshRemoteStreams(call.peer));
 
     this.tuneCall(call);
   }
 
+  private onCallClosed(call: MediaConnection) {
+    const e = this.peers.get(call.peer);
+    if (!e || e.call !== call) return; // ligação antiga, já foi trocada
+
+    e.call = null;
+    e.stream = null;
+    e.screenStream = null;
+    e.trackKey = "";
+    e.rtt = null;
+    e.fps = null;
+
+    // Se os dados ainda estão abertos, quem ligou refaz a chamada no checkHealth
+    if (!e.conn?.open) this.remove(e.id);
+    else this.emit();
+  }
+
   // Separa o que chega: [áudio + câmera] e [tela]
-  private refreshRemoteStreams(e: PeerEntry) {
-    const pc = e.call?.peerConnection;
-    if (!pc) return;
+  private refreshRemoteStreams(id: string) {
+    const e = this.peers.get(id);
+    const pc = e?.call?.peerConnection;
+    if (!e || !pc) return;
 
     const audio = pc.getTransceivers().find((t) => t.receiver.track?.kind === "audio")?.receiver.track;
     const videos = videoTransceivers(pc).map((t) => t.receiver.track);
@@ -358,8 +424,12 @@ export class Room {
   private onMessage(from: string, msg: Message) {
     if (!msg || typeof msg !== "object") return;
 
+    const e = this.peers.get(from);
+    if (e) e.lastSeen = Date.now(); // qualquer mensagem conta como sinal de vida
+
+    if (msg.type === "hb") return;
+
     if (msg.type === "state") {
-      const e = this.peers.get(from);
       if (!e) return;
       e.name = String(msg.name || "Sem nome").slice(0, 32);
       e.mic = !!msg.mic;
@@ -381,19 +451,109 @@ export class Room {
       .map((e) => e.id);
   }
 
-  private remove(id: string) {
+  private remove(id: string, silent = false) {
     const e = this.peers.get(id);
     if (!e) return;
     this.peers.delete(id);
-    e.call?.close();
-    e.conn?.close();
+    if (e.call) {
+      const call = e.call;
+      e.call = null;
+      call.close();
+    }
+    if (e.conn) {
+      const conn = e.conn;
+      e.conn = null;
+      conn.close();
+    }
 
-    if (!this.closed && e.name !== "Conectando…") {
+    // Se a pessoa já voltou com o mesmo nome, não avisa que "saiu"
+    const rejoined = [...this.peers.values()].some((p) => p.name === e.name);
+
+    if (!this.closed && !silent && !rejoined && e.name !== "Conectando…") {
       this.showNotice(`${e.name} saiu da reunião.`);
     }
     if (!this.closed && id === this.hostId && !this.isHost) {
       this.showNotice("Quem criou a sala saiu. Vocês continuam conectados, mas ninguém novo consegue entrar.");
     }
+    this.emit();
+  }
+
+  /* ---------- Saúde da conexão ---------- */
+  private sendHeartbeat() {
+    const msg: Message = { type: "hb" };
+    for (const e of this.peers.values()) {
+      if (e.conn?.open) {
+        try {
+          e.conn.send(msg);
+        } catch {
+          /* conexão fechando */
+        }
+      }
+    }
+  }
+
+  private checkHealth() {
+    if (this.closed) return;
+    const now = Date.now();
+
+    for (const e of [...this.peers.values()]) {
+      const open = !!e.conn?.open;
+
+      // Nunca conectou ou parou de dar sinal: remove
+      if (!open && now - e.lastSeen > CONNECT_TIMEOUT_MS) {
+        this.remove(e.id);
+        continue;
+      }
+      if (open && now - e.lastSeen > PEER_TIMEOUT_MS) {
+        this.remove(e.id);
+        continue;
+      }
+      if (!open) continue;
+
+      // Áudio/vídeo: acompanha se está conectado
+      const state = e.call?.peerConnection?.connectionState;
+      if (state === "connected") {
+        e.mediaBadSince = 0;
+        e.retries = 0;
+        e.gaveUp = false;
+        continue;
+      }
+      if (!e.mediaBadSince) e.mediaBadSince = now;
+
+      // Só quem iniciou a ligação refaz (evita os dois ligarem ao mesmo tempo)
+      if (!e.initiator) continue;
+
+      const failed = !e.call || state === "failed" || state === "closed";
+      const stuck = now - e.mediaBadSince > MEDIA_TIMEOUT_MS;
+      if (failed || stuck) this.recall(e);
+    }
+  }
+
+  private recall(e: PeerEntry) {
+    if (!this.peer || this.closed) return;
+
+    if (e.retries >= MAX_MEDIA_RETRIES) {
+      if (!e.gaveUp) {
+        e.gaveUp = true;
+        this.showNotice(`Não foi possível conectar o áudio e vídeo com ${e.name}. Tentem sair e entrar de novo.`);
+      }
+      return;
+    }
+
+    e.retries++;
+    const old = e.call;
+    e.call = null;
+    old?.close();
+
+    e.stream = null;
+    e.screenStream = null;
+    e.trackKey = "";
+    e.rtt = null;
+    e.fps = null;
+    e.mediaBadSince = Date.now();
+
+    const call = this.peer.call(e.id, this.outStream!);
+    this.handleCall(call);
     this.emit();
   }
 
@@ -686,7 +846,7 @@ export class Room {
     if (this.closed) return;
     this.closed = true;
 
-    if (this.statsTimer) window.clearInterval(this.statsTimer);
+    if (this.timer) window.clearInterval(this.timer);
     this.teardown();
 
     this.camTrack?.stop();

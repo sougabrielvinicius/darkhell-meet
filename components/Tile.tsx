@@ -3,8 +3,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useSpeaking } from "@/lib/hooks";
-import { avatarColor, initials } from "@/lib/media";
+import { avatarColor } from "@/lib/media";
 import { MaximizeIcon, MicOffIcon, ScreenIcon, VolumeIcon } from "./Icons";
+import LogoMark from "./LogoMark";
 import PingBadge from "./PingBadge";
 
 interface TileProps {
@@ -89,15 +90,17 @@ export default function Tile({
         } ${videoOn ? "opacity-100" : "opacity-0"}`}
       />
 
-      {/* Avatar quando a câmera está desligada */}
+      {/* Avatar com a logo quando a câmera está desligada */}
       {!videoOn && (
         <div
-          className={`relative flex size-12 items-center justify-center rounded-full text-base font-bold text-white @[16rem]:size-20 @[16rem]:text-2xl @[28rem]:size-24 @[28rem]:text-3xl ${
+          role="img"
+          aria-label={name}
+          className={`relative flex size-12 items-center justify-center rounded-full @[16rem]:size-20 @[28rem]:size-24 ${
             speaking ? "ring-4 ring-emerald-500 ring-offset-4 ring-offset-[#141419]" : ""
           }`}
           style={{ backgroundColor: avatarColor(name) }}
         >
-          {initials(name)}
+          <LogoMark className="h-auto w-[60%] text-white" />
         </div>
       )}
 
